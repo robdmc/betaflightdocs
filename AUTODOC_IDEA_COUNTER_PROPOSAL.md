@@ -1,0 +1,1489 @@
+# Betaflight Auto-Documentation System - Counter-Proposal
+
+**Created**: 2025-12-15
+**Status**: Alternative Design
+**In Response To**: `AUTODOC_IDEA.md`
+
+---
+
+## Executive Summary
+
+The original proposal takes a **documentation-centric** approach: generate summaries for everything, cache them, query the summaries. This counter-proposal argues for a **structure-centric** approach:
+
+> **Core Insight**: With LLMs, you don't need pre-generated prose documentation. You need **structural indexes** that help the LLM efficiently locate and load **actual source code**.
+
+Pre-generating 847 summaries that lossy-compress source code, then querying those summaries, is strictly worse than reading source code with good navigation aids.
+
+### Key Differences
+
+| Aspect | Original Proposal | This Counter-Proposal |
+|--------|------------------|----------------------|
+| **Philosophy** | Generate documentation | Aggregate existing knowledge |
+| **Bootstrap cost** | ~$28 (9.5M tokens) | ~$3-5 (~500K tokens) |
+| **LLM tasks** | 847 | 20-30 |
+| **Structural analysis** | LLM-generated | tree-sitter (deterministic) |
+| **Existing docs** | Ignored | Indexed (comments, READMEs, wiki, commits) |
+| **File summaries** | Pre-generate all 400+ | Generate none (use source + comments) |
+| **Function docs** | Pre-generate 600+ | Deep-dive only (~10 complex algorithms) |
+| **Query answering** | Load cached summaries | Load extracted knowledge + source |
+| **Accuracy** | Summaries may hallucinate | Source + human comments are authoritative |
+| **Maintenance** | Complex patch system | Re-run static analysis (~5 sec) |
+
+---
+
+## Critique of Original Approach
+
+### Problem 1: Summaries Are Lossy Abstractions
+
+When someone asks "why does `pidController()` multiply by 0.5f on line 847?", no pre-generated summary will capture that detail. You'll need to read the source anyway.
+
+**The summary paradox**:
+- Too short → misses important details
+- Too long → might as well read the source
+- Any length → gets stale when code changes
+
+### Problem 2: LLM-Generated Structure is Unreliable
+
+The original proposal uses LLMs to extract dependency graphs. This is problematic because:
+
+```c
+// LLMs struggle with these C patterns:
+typedef void (*callback_t)(void);
+callback_t handlers[] = {func1, func2, func3};  // Function pointer array
+handlers[idx]();  // Which function is called? LLM can't know.
+
+#ifdef USE_ACC
+    processAcc();  // Conditional compilation - depends on build config
+#endif
+
+#define CALL_SENSOR(x) sensor_##x()  // Macro-generated call
+CALL_SENSOR(gyro);  // Calls sensor_gyro() - LLMs often miss this
+```
+
+Static analysis tools handle these patterns correctly (or explicitly flag them as indirect). LLMs hallucinate relationships.
+
+### Problem 3: Token Cost Analysis is Misleading
+
+The original estimate ($28 for bootstrap) ignores:
+
+1. **Prompt caching**: After first read, cached input costs ~10% of original
+2. **On-demand is often cheaper**: Why document 400 files if users only ask about 50?
+3. **Output tokens cost 5x input**: Generating summaries is expensive
+4. **Maintenance multiplier**: Every code change potentially invalidates summaries
+
+### Problem 4: Over-Engineering
+
+The original proposes:
+- 847 tasks with priorities and dependencies
+- Scoring algorithms for task selection
+- Crash recovery and retry logic
+- Patch-based multi-version system
+- Session management infrastructure
+
+This is significant complexity for a system whose core value proposition (pre-generated summaries) is questionable.
+
+### Problem 5: Cache Invalidation is Hard
+
+When `pid.c` changes:
+- Which summaries are stale? (pid.c, obviously)
+- Which query cache entries are stale? (anything that referenced PID?)
+- Which dependent docs are stale? (files that call pid functions?)
+
+The original document doesn't solve this. It hand-waves "git diff analysis" but the semantic question "does this diff change the answer to query X?" is AI-complete.
+
+---
+
+## Counter-Proposal: Structure-Centric Architecture
+
+### Core Principles
+
+**1. Separate structure from understanding:**
+- **Structure** (what exists, what calls what): Extract with static analysis tools. Fast, accurate, deterministic, zero LLM cost.
+- **Understanding** (what does it mean, how does it work): LLM reads actual source code at query time, guided by structural indexes.
+
+**2. Don't generate what already exists—index it:**
+- **Code comments**: Developers already wrote explanations. Extract and index them.
+- **Doc comments**: Doxygen/Javadoc-style documentation is authoritative. Capture it.
+- **User documentation**: READMEs, wikis, CLI help text. Index and search them.
+- **Commit messages**: Developer intent for changes. Link to affected code.
+
+The goal is to be a **knowledge aggregator**, not a knowledge generator. Only generate understanding where no human explanation exists.
+
+### Directory Structure
+
+```
+.betaflight-docs/
+├── structural/                      # Generated by static analysis (NOT LLM)
+│   ├── symbols.json                # All functions, structs, enums, macros
+│   ├── call-graph.json             # Function → functions it calls
+│   ├── reverse-call-graph.json     # Function → functions that call it
+│   ├── include-graph.json          # File → files it includes
+│   ├── type-definitions.json       # Struct/enum definitions
+│   └── file-metrics.json           # Lines, complexity, symbol counts
+│
+├── extracted/                       # Human-written knowledge (indexed, NOT generated)
+│   ├── doc-comments.json           # Doxygen/Javadoc extracted from source
+│   ├── inline-comments.json        # Significant inline comments by symbol
+│   ├── todo-fixme.json             # TODO/FIXME/HACK markers with context
+│   ├── readme-sections.json        # Parsed sections from README files
+│   ├── cli-help.json               # CLI command help text
+│   └── config-descriptions.json    # Parameter descriptions from CLI/configurator
+│
+├── external/                        # External documentation references
+│   ├── wiki-index.json             # Topic → wiki URL mappings
+│   ├── wiki-cache/                 # Optionally cached wiki pages
+│   │   ├── pid-tuning.md
+│   │   └── ...
+│   └── related-repos.json          # Links to configurator, docs repo, etc.
+│
+├── git-context/                     # Version and change tracking
+│   ├── recent-changes.json         # Last N commits with affected files
+│   └── file-history.json           # Per-file: last modified, key commits
+│
+├── understanding/                   # Generated by LLM (minimal, high-value)
+│   ├── architecture.md             # System overview (~5K tokens to generate)
+│   ├── subsystems/                 # 10-15 subsystem explanations
+│   │   ├── flight-control.md       # PID, mixer, filters
+│   │   ├── sensor-fusion.md        # Gyro, acc, mag, baro
+│   │   ├── receiver.md             # RX protocols, channel processing
+│   │   ├── motor-output.md         # Protocols, mixing, DShot
+│   │   ├── osd.md                  # On-screen display system
+│   │   ├── blackbox.md             # Flight logging
+│   │   ├── gps.md                  # GPS and navigation
+│   │   ├── vtx.md                  # Video transmitter control
+│   │   ├── configuration.md        # Settings, CLI, EEPROM
+│   │   ├── msp.md                  # MultiWii Serial Protocol
+│   │   ├── scheduler.md            # Task scheduling system
+│   │   ├── initialization.md       # Boot sequence
+│   │   └── safety.md               # Failsafe, arming, warnings
+│   │
+│   └── deep-dives/                 # Only for genuinely complex algorithms
+│       ├── pid-controller.md       # The PID math, tuning theory
+│       ├── gyro-filtering.md       # Filter chain, RPM filtering
+│       ├── feedforward.md          # FF implementation details
+│       ├── anti-gravity.md         # Throttle-based I-term boost
+│       ├── motor-mixing.md         # Mixer geometry math
+│       └── rc-smoothing.md         # Input filtering/interpolation
+│
+├── query-patterns/                  # Common question → file mappings
+│   └── topics.json                 # "failsafe" → [failsafe.c, fc_core.c, ...]
+│
+└── metadata.json                    # Version tracking
+    {
+      "structure_version": "abc123",
+      "understanding_version": "v4.5.3",
+      "last_structural_update": "2025-12-15T10:00:00Z",
+      "wiki_cache_date": "2025-12-15",
+      "git_context_head": "def456"
+    }
+```
+
+### What Gets Generated
+
+#### By Static Analysis (tree-sitter) - Zero LLM Cost
+
+| Artifact | Description | Update Cost |
+|----------|-------------|-------------|
+| `symbols.json` | Every function, struct, enum, macro with file:line | Re-run parser (~5 sec) |
+| `call-graph.json` | Function A calls [B, C, D] | Re-run parser |
+| `include-graph.json` | File A includes [B.h, C.h] | Re-run parser |
+| `type-definitions.json` | Struct fields, enum values | Re-run parser |
+| `file-metrics.json` | LOC, cyclomatic complexity, symbol counts | Re-run parser |
+
+#### By Extraction (parsing existing human-written docs) - Zero LLM Cost
+
+| Artifact | Description | Source | Update Cost |
+|----------|-------------|--------|-------------|
+| `doc-comments.json` | Doxygen `/** */` comments linked to symbols | Source files | Re-run parser |
+| `inline-comments.json` | Significant `//` comments near code | Source files | Re-run parser |
+| `todo-fixme.json` | TODO/FIXME/HACK markers | Source files | Re-run parser |
+| `readme-sections.json` | Parsed headings and content | README.md files | Re-run on change |
+| `cli-help.json` | CLI command descriptions | CLI source/output | Extract once |
+| `config-descriptions.json` | Parameter descriptions | Settings tables | Extract once |
+| `wiki-index.json` | Topic → URL mappings | Wiki scrape | Periodic refresh |
+| `recent-changes.json` | Commits with messages and files | Git log | On each query |
+
+#### By LLM - Minimal, High-Value Only
+
+| Artifact | Description | Generation Cost | Regeneration Trigger |
+|----------|-------------|-----------------|---------------------|
+| `architecture.md` | System overview | ~$0.30 | Major version only |
+| `subsystems/*.md` | 15 subsystem docs | ~$2.00 | Significant refactors |
+| `deep-dives/*.md` | 5-10 algorithm explanations | ~$1.50 | Algorithm changes |
+| `topics.json` | Query routing hints | ~$0.50 | New subsystems added |
+
+**Total LLM cost: ~$4-5** (vs $28 in original proposal)
+
+---
+
+## Capturing Existing Knowledge
+
+A key insight: **developers have already written documentation**—in comments, READMEs, commit messages, and wikis. The system should harvest this knowledge rather than regenerate it with an LLM.
+
+### Code Comments: The Richest Source of Intent
+
+#### Doc Comments (Doxygen-style)
+
+Many C projects use structured documentation comments:
+
+```c
+/**
+ * @brief Calculate PID controller output for one axis
+ * @param pidProfile Pointer to active PID configuration
+ * @param axis The axis being calculated (ROLL, PITCH, YAW)
+ * @param currentTimeUs Current system time in microseconds
+ * @return The calculated PID output value
+ *
+ * This function implements the core PID algorithm with:
+ * - Setpoint weighting for P and D terms
+ * - I-term relax to prevent windup during fast maneuvers
+ * - D-term filtering to reduce noise amplification
+ */
+float pidCalculateSingleAxis(const pidProfile_t *pidProfile, int axis, timeUs_t currentTimeUs);
+```
+
+**Extraction**: Tree-sitter captures comment nodes. We parse `@brief`, `@param`, `@return` tags and link them to the following function/struct.
+
+**Storage** (doc-comments.json):
+```json
+{
+  "pidCalculateSingleAxis": {
+    "file": "flight/pid.c",
+    "line": 234,
+    "brief": "Calculate PID controller output for one axis",
+    "params": {
+      "pidProfile": "Pointer to active PID configuration",
+      "axis": "The axis being calculated (ROLL, PITCH, YAW)",
+      "currentTimeUs": "Current system time in microseconds"
+    },
+    "returns": "The calculated PID output value",
+    "description": "This function implements the core PID algorithm with: - Setpoint weighting for P and D terms - I-term relax to prevent windup during fast maneuvers - D-term filtering to reduce noise amplification"
+  }
+}
+```
+
+#### Inline Comments (Developer Intent)
+
+Inline comments often explain the "why" that code alone cannot convey:
+
+```c
+// Apply anti-gravity boost to I-term during rapid throttle changes
+// This prevents nose dip on punch-outs and nose rise on throttle cuts
+iterm *= antiGravityBoost;
+
+// IMPORTANT: This must run before mixer to ensure motor output is limited
+// See issue #8234 for the race condition this prevents
+updateMotorLimits();
+```
+
+**Extraction strategy**:
+- Capture comments that precede or are on the same line as significant statements
+- Prioritize comments containing: "IMPORTANT", "NOTE", "TODO", "FIXME", "HACK", "XXX", "because", "reason", "prevents", "ensures"
+- Link to nearest symbol (function, variable assignment, control flow)
+
+**Storage** (inline-comments.json):
+```json
+{
+  "flight/pid.c": {
+    "345": {
+      "comment": "Apply anti-gravity boost to I-term during rapid throttle changes. This prevents nose dip on punch-outs and nose rise on throttle cuts",
+      "context": "iterm *= antiGravityBoost",
+      "nearest_symbol": "pidController"
+    },
+    "892": {
+      "comment": "IMPORTANT: This must run before mixer to ensure motor output is limited. See issue #8234 for the race condition this prevents",
+      "context": "updateMotorLimits()",
+      "nearest_symbol": "taskMainPidLoop",
+      "references_issue": "#8234"
+    }
+  }
+}
+```
+
+#### TODO/FIXME/HACK Markers
+
+These reveal technical debt, known issues, and planned improvements:
+
+```c
+// TODO(diehertz): Implement per-motor RPM filtering when bidirectional DShot is available
+// FIXME: This assumes 8 motors max, will break for octocopters with redundancy
+// HACK: Workaround for STM32F4 DMA alignment issue, remove when we drop F4 support
+```
+
+**Storage** (todo-fixme.json):
+```json
+{
+  "todos": [
+    {
+      "type": "TODO",
+      "author": "diehertz",
+      "file": "flight/rpm_filter.c",
+      "line": 156,
+      "text": "Implement per-motor RPM filtering when bidirectional DShot is available",
+      "symbol": "rpmFilterInit"
+    }
+  ],
+  "fixmes": [...],
+  "hacks": [...]
+}
+```
+
+### User-Facing Documentation
+
+#### README Files
+
+Betaflight has README.md files that explain high-level concepts. Parse these into searchable sections:
+
+**Extraction**:
+```python
+def parse_readme(path: Path) -> dict:
+    content = path.read_text()
+    sections = {}
+    current_heading = "intro"
+    current_content = []
+
+    for line in content.split('\n'):
+        if line.startswith('#'):
+            # Save previous section
+            if current_content:
+                sections[current_heading] = '\n'.join(current_content)
+            current_heading = line.lstrip('#').strip().lower()
+            current_content = []
+        else:
+            current_content.append(line)
+
+    return sections
+```
+
+**Storage** (readme-sections.json):
+```json
+{
+  "README.md": {
+    "installation": "## Installation\n\nDownload the latest release...",
+    "building": "## Building\n\nRequires ARM GCC toolchain...",
+    "contributing": "## Contributing\n\nPlease read CONTRIBUTING.md..."
+  },
+  "src/main/flight/README.md": {
+    "pid controller": "The PID controller implementation...",
+    "mixer": "Motor mixing transforms PID outputs..."
+  }
+}
+```
+
+#### CLI Help Text
+
+The CLI has built-in help that describes every command and setting:
+
+```
+# help
+Available commands:
+  adjrange     Configure adjustment ranges
+  aux          Configure auxiliary switches
+  beacon       Configure beacon
+  ...
+
+# get pid
+pid_process_denom = 1
+    Allowed range: 1 - 16
+    Description: PID loop frequency divider
+```
+
+**Extraction**: Run CLI commands and parse output, or extract from source code where help strings are defined.
+
+**Storage** (cli-help.json):
+```json
+{
+  "commands": {
+    "adjrange": {
+      "description": "Configure adjustment ranges",
+      "usage": "adjrange <index> <enable> <range> <channel> <type> <value>",
+      "source_file": "src/main/cli/cli.c",
+      "source_line": 1234
+    }
+  },
+  "settings": {
+    "pid_process_denom": {
+      "description": "PID loop frequency divider",
+      "min": 1,
+      "max": 16,
+      "default": 1,
+      "source_file": "src/main/pg/pid.c"
+    }
+  }
+}
+```
+
+#### Wiki Integration
+
+The Betaflight wiki contains extensive user documentation. Index it for topic mapping:
+
+**Storage** (wiki-index.json):
+```json
+{
+  "topics": {
+    "pid tuning": {
+      "url": "https://github.com/betaflight/betaflight/wiki/PID-Tuning-Guide",
+      "title": "PID Tuning Guide",
+      "last_cached": "2025-12-15",
+      "keywords": ["pid", "tuning", "p-gain", "i-gain", "d-gain", "filters"]
+    },
+    "blackbox logging": {
+      "url": "https://github.com/betaflight/betaflight/wiki/Blackbox-Logging",
+      "title": "Blackbox Logging",
+      "keywords": ["blackbox", "logging", "debug", "analysis"]
+    }
+  }
+}
+```
+
+**Cache strategy**: Optionally fetch and cache wiki pages as markdown for offline/faster access. Refresh periodically or on-demand.
+
+### Git Context: Change History and Intent
+
+#### Commit Messages as Documentation
+
+When code changes, commit messages explain why:
+
+```
+fix: prevent I-term windup during crash recovery (#12345)
+
+When crash recovery activates, the I-term could accumulate during
+the disarmed state, causing a jump on re-arm. This patch resets
+the I-term when entering crash recovery mode.
+
+Fixes #12340
+```
+
+**Extraction**:
+```bash
+git log --format="%H|%s|%b|%aI" --since="2024-01-01" -- src/main/flight/
+```
+
+**Storage** (recent-changes.json):
+```json
+{
+  "head": "abc123def",
+  "changes": [
+    {
+      "hash": "abc123def",
+      "date": "2025-12-10T14:30:00Z",
+      "subject": "fix: prevent I-term windup during crash recovery (#12345)",
+      "body": "When crash recovery activates, the I-term could accumulate...",
+      "files": ["flight/pid.c", "flight/failsafe.c"],
+      "functions_affected": ["pidController", "failsafeOnRxSuspend"],
+      "references": ["#12345", "#12340"]
+    }
+  ]
+}
+```
+
+#### File History for Context
+
+Track when files last changed and why:
+
+**Storage** (file-history.json):
+```json
+{
+  "flight/pid.c": {
+    "last_modified": "2025-12-10",
+    "last_commit": "abc123def",
+    "last_commit_message": "fix: prevent I-term windup during crash recovery",
+    "significant_commits": [
+      {
+        "hash": "xyz789",
+        "date": "2025-11-15",
+        "subject": "feat: add dynamic D-term filtering"
+      },
+      {
+        "hash": "lmn456",
+        "date": "2025-10-01",
+        "subject": "refactor: split PID calculation into separate functions"
+      }
+    ]
+  }
+}
+```
+
+### Using Extracted Knowledge in Queries
+
+When answering a question, the system can now draw from multiple sources:
+
+```
+User: "Why does the I-term reset during failsafe?"
+
+Context assembled:
+1. Symbol lookup: resetItermOnFailsafe() in failsafe.c:234
+2. Doc comment: "@brief Reset I-term accumulator when failsafe activates"
+3. Inline comment: "// Prevents jump on re-arm, see #12345"
+4. Commit message: "fix: prevent I-term windup during crash recovery"
+5. Source code: The actual implementation
+6. Wiki: Link to failsafe documentation page
+
+Answer: "The I-term resets during failsafe to prevent windup. As explained
+in the code comment at failsafe.c:234, without this reset the I-term would
+accumulate during the disarmed state and cause a control jump on re-arm.
+This was fixed in commit abc123 (PR #12345). See the failsafe wiki page
+for more details: [link]"
+```
+
+This answer is **grounded in existing documentation** rather than generated from scratch, making it more authoritative and traceable.
+
+---
+
+## Query Processing Architecture
+
+### The Query Flow
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│ User Query: "How does the PID controller handle D-term filtering?" │
+└─────────────────────────────────────────────────────────────────┘
+                                │
+                                ▼
+┌─────────────────────────────────────────────────────────────────┐
+│ Step 1: Topic Identification                                     │
+│   Keywords: [PID, D-term, derivative, filter]                    │
+│   Subsystem: flight-control                                      │
+└─────────────────────────────────────────────────────────────────┘
+                                │
+                                ▼
+┌─────────────────────────────────────────────────────────────────┐
+│ Step 2: Symbol Lookup (structural/symbols.json)                  │
+│   Matches:                                                       │
+│   - pidController() in flight/pid.c:234                         │
+│   - applyDtermFiltering() in flight/pid.c:567                   │
+│   - dtermLowpassApply() in flight/pid.c:189                     │
+│   - pidProfile->dterm_lpf1_type in pg/pg_ids.h                  │
+└─────────────────────────────────────────────────────────────────┘
+                                │
+                                ▼
+┌─────────────────────────────────────────────────────────────────┐
+│ Step 3: Extracted Knowledge Lookup                               │
+│   From doc-comments.json:                                        │
+│   - applyDtermFiltering: "@brief Apply lowpass filters to D"    │
+│   From inline-comments.json:                                     │
+│   - Line 567: "// Cascaded filter - LPF1 then LPF2 if enabled"  │
+│   From cli-help.json:                                            │
+│   - dterm_lpf1_type: "D-term lowpass filter type (PT1/BIQUAD)"  │
+│   From wiki-index.json:                                          │
+│   - Related: "Filter Tuning Guide" wiki page                     │
+└─────────────────────────────────────────────────────────────────┘
+                                │
+                                ▼
+┌─────────────────────────────────────────────────────────────────┐
+│ Step 4: Context Assembly                                         │
+│   Load (prioritized by relevance):                               │
+│   1. Doc comments for matched symbols (already indexed)          │
+│   2. Inline comments near relevant code (already indexed)        │
+│   3. understanding/subsystems/flight-control.md (background)     │
+│   4. understanding/deep-dives/gyro-filtering.md (if exists)      │
+│   5. Source: flight/pid.c lines 560-620 (filter implementation)  │
+│   6. CLI setting descriptions for dterm_lpf* settings            │
+│   7. Wiki link for "Filter Tuning Guide" (reference only)        │
+└─────────────────────────────────────────────────────────────────┘
+                                │
+                                ▼
+┌─────────────────────────────────────────────────────────────────┐
+│ Step 5: LLM Synthesis                                            │
+│   Input: Extracted knowledge + source code + context docs        │
+│   Output: Answer grounded in existing docs, with references      │
+│   Cost: ~10K tokens input (cached), ~2K tokens output            │
+└─────────────────────────────────────────────────────────────────┘
+                                │
+                                ▼
+┌─────────────────────────────────────────────────────────────────┐
+│ Answer: "The D-term filtering in Betaflight uses a cascaded     │
+│ filter approach. According to the code comment at pid.c:567,    │
+│ 'LPF1 is applied first, then LPF2 if enabled.' The filter       │
+│ types (PT1, BIQUAD, PT2, PT3) are configured via CLI settings   │
+│ dterm_lpf1_type and dterm_lpf2_type. See the Filter Tuning      │
+│ Guide wiki page for tuning recommendations: [link]"              │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+### Why This is Better Than Pre-Generated Summaries
+
+1. **Always current**: Reading source means answers reflect actual code
+2. **Arbitrary detail**: Can zoom into any line, any variable
+3. **No hallucination risk**: Source code is ground truth
+4. **Grounded in developer intent**: Uses actual comments and commit messages, not LLM interpretations
+5. **Authoritative references**: Can cite wiki pages, CLI help, and doc comments directly
+6. **Prompt caching**: Repeated source reads are cheap (~10% after first)
+7. **Less maintenance**: Structural index updates are instant (re-run parser)
+
+---
+
+## Static Analysis Implementation
+
+### Using tree-sitter for C Parsing
+
+```python
+#!/usr/bin/env python3
+"""
+structural_analyzer.py - Extract codebase structure using tree-sitter
+Zero LLM cost, runs in seconds, deterministic output
+"""
+
+import json
+import re
+from pathlib import Path
+from datetime import datetime
+from tree_sitter import Language, Parser
+import tree_sitter_c as tsc
+
+def analyze_codebase(root: Path) -> dict:
+    """Extract complete structural information from C codebase."""
+
+    parser = Parser()
+    parser.set_language(tsc.language())
+
+    symbols = {}        # name → {file, line, type, signature, doc_comment}
+    call_graph = {}     # function → [functions it calls]
+    includes = {}       # file → [files it includes]
+    types = {}          # struct/enum name → definition
+    doc_comments = {}   # symbol → parsed doc comment
+    inline_comments = {}  # file → {line: comment_data}
+    todos = []          # List of TODO/FIXME/HACK markers
+
+    c_files = list(root.glob("src/**/*.c")) + list(root.glob("src/**/*.h"))
+
+    for file_path in c_files:
+        relative_path = str(file_path.relative_to(root))
+        source = file_path.read_bytes()
+        source_text = source.decode('utf-8', errors='replace')
+        tree = parser.parse(source)
+
+        # Extract all comments first (for linking to symbols)
+        file_comments = extract_all_comments(source_text, tree, relative_path)
+        if file_comments["inline"]:
+            inline_comments[relative_path] = file_comments["inline"]
+        todos.extend(file_comments["todos"])
+
+        # Extract function definitions with their doc comments
+        func_query = tsc.language().query("""
+            (function_definition
+                declarator: (function_declarator
+                    declarator: (identifier) @name)
+                body: (compound_statement) @body) @func
+        """)
+
+        for match in func_query.matches(tree.root_node):
+            func_node = match[0]
+            name_node = next(n for n in match if n.type == 'identifier')
+            body_node = next(n for n in match if n.type == 'compound_statement')
+
+            func_name = source[name_node.start_byte:name_node.end_byte].decode()
+            func_line = name_node.start_point[0] + 1
+
+            # Look for doc comment preceding this function
+            doc_comment = find_preceding_doc_comment(source_text, func_node)
+
+            symbols[func_name] = {
+                "type": "function",
+                "file": relative_path,
+                "line": func_line,
+                "signature": extract_signature(source, func_node),
+            }
+
+            if doc_comment:
+                parsed_doc = parse_doxygen_comment(doc_comment)
+                symbols[func_name]["doc_comment"] = parsed_doc
+                doc_comments[func_name] = {
+                    "file": relative_path,
+                    "line": func_line,
+                    **parsed_doc
+                }
+
+            call_graph[func_name] = extract_calls(source, body_node)
+
+        # Extract struct definitions
+        struct_query = tsc.language().query("""
+            (struct_specifier
+                name: (type_identifier) @name
+                body: (field_declaration_list) @fields)
+        """)
+
+        for match in struct_query.matches(tree.root_node):
+            # ... extract struct fields with doc comments
+            pass
+
+        # Extract includes
+        include_query = tsc.language().query("""
+            (preproc_include path: (_) @path)
+        """)
+
+        includes[relative_path] = [
+            extract_include_path(source, match[0])
+            for match in include_query.matches(tree.root_node)
+        ]
+
+    return {
+        "symbols": symbols,
+        "call_graph": call_graph,
+        "reverse_call_graph": invert_graph(call_graph),
+        "includes": includes,
+        "types": types,
+        "doc_comments": doc_comments,
+        "inline_comments": inline_comments,
+        "todos": todos,
+        "metadata": {
+            "files_analyzed": len(c_files),
+            "functions_found": len([s for s in symbols.values() if s["type"] == "function"]),
+            "comments_extracted": len(doc_comments),
+            "todos_found": len(todos),
+            "generated_at": datetime.now().isoformat()
+        }
+    }
+
+
+def extract_all_comments(source_text: str, tree, file_path: str) -> dict:
+    """Extract all comments, categorizing them by type."""
+    inline = {}
+    todos = []
+
+    # Find all comment nodes
+    comment_query = tsc.language().query("(comment) @comment")
+
+    for match in comment_query.matches(tree.root_node):
+        node = match[0]
+        comment_text = source_text[node.start_byte:node.end_byte]
+        line = node.start_point[0] + 1
+
+        # Check for TODO/FIXME/HACK markers
+        todo_match = re.search(r'\b(TODO|FIXME|HACK|XXX)(\([^)]+\))?:?\s*(.+)', comment_text)
+        if todo_match:
+            todos.append({
+                "type": todo_match.group(1),
+                "author": todo_match.group(2).strip("()") if todo_match.group(2) else None,
+                "text": todo_match.group(3).strip(),
+                "file": file_path,
+                "line": line
+            })
+
+        # Check for significant inline comments (not doc comments)
+        if not comment_text.startswith("/**"):
+            # Prioritize comments with intent keywords
+            significance_keywords = [
+                "IMPORTANT", "NOTE", "WARNING", "CAUTION",
+                "because", "reason", "prevents", "ensures",
+                "workaround", "hack", "temporary", "assumes"
+            ]
+            is_significant = any(kw.lower() in comment_text.lower() for kw in significance_keywords)
+
+            # Also capture multi-line comments or comments > 50 chars
+            is_substantial = len(comment_text) > 50 or comment_text.count('\n') > 0
+
+            if is_significant or is_substantial:
+                # Clean up comment markers
+                cleaned = re.sub(r'^//\s*', '', comment_text)
+                cleaned = re.sub(r'^/\*\s*|\s*\*/$', '', cleaned)
+                cleaned = cleaned.strip()
+
+                if cleaned:
+                    inline[str(line)] = {
+                        "comment": cleaned,
+                        "significant": is_significant
+                    }
+
+    return {"inline": inline, "todos": todos}
+
+
+def find_preceding_doc_comment(source_text: str, node) -> str | None:
+    """Find a /** ... */ doc comment immediately preceding a node."""
+    # Look at the text before this node
+    start = node.start_byte
+    preceding_text = source_text[max(0, start-500):start]
+
+    # Find the last doc comment
+    matches = list(re.finditer(r'/\*\*[\s\S]*?\*/', preceding_text))
+    if matches:
+        last_match = matches[-1]
+        # Check it's close to the node (within a few lines)
+        between = preceding_text[last_match.end():]
+        if between.count('\n') <= 2:  # Allow blank line between comment and function
+            return last_match.group(0)
+
+    return None
+
+
+def parse_doxygen_comment(comment: str) -> dict:
+    """Parse a Doxygen-style comment into structured data."""
+    result = {}
+
+    # Remove comment markers
+    text = re.sub(r'^/\*\*\s*|\s*\*/$', '', comment)
+    text = re.sub(r'^\s*\*\s?', '', text, flags=re.MULTILINE)
+
+    # Extract @brief
+    brief_match = re.search(r'@brief\s+(.+?)(?=@\w|$)', text, re.DOTALL)
+    if brief_match:
+        result["brief"] = brief_match.group(1).strip()
+
+    # Extract @param entries
+    params = {}
+    for match in re.finditer(r'@param\s+(\w+)\s+(.+?)(?=@\w|$)', text, re.DOTALL):
+        params[match.group(1)] = match.group(2).strip()
+    if params:
+        result["params"] = params
+
+    # Extract @return
+    return_match = re.search(r'@returns?\s+(.+?)(?=@\w|$)', text, re.DOTALL)
+    if return_match:
+        result["returns"] = return_match.group(1).strip()
+
+    # Extract remaining description (text not in @ tags)
+    remaining = re.sub(r'@\w+\s+[^@]+', '', text).strip()
+    if remaining and remaining != result.get("brief"):
+        result["description"] = remaining
+
+    return result
+
+
+def extract_calls(source: bytes, body_node) -> list[str]:
+    """Extract function calls from a function body."""
+    calls = []
+    call_query = tsc.language().query("""
+        (call_expression
+            function: (identifier) @callee)
+    """)
+
+    for match in call_query.matches(body_node):
+        callee = source[match[0].start_byte:match[0].end_byte].decode()
+        if callee not in calls:
+            calls.append(callee)
+
+    return calls
+
+
+def invert_graph(call_graph: dict) -> dict:
+    """Create reverse call graph: function → functions that call it."""
+    reverse = {}
+    for caller, callees in call_graph.items():
+        for callee in callees:
+            if callee not in reverse:
+                reverse[callee] = []
+            reverse[callee].append(caller)
+    return reverse
+```
+
+### Output Example: symbols.json
+
+```json
+{
+  "pidController": {
+    "type": "function",
+    "file": "src/main/flight/pid.c",
+    "line": 234,
+    "signature": "void pidController(const pidProfile_t *pidProfile, timeUs_t currentTimeUs)",
+    "doc_comment": {
+      "brief": "Main PID controller calculation",
+      "params": {
+        "pidProfile": "Pointer to active PID configuration",
+        "currentTimeUs": "Current system time in microseconds"
+      },
+      "description": "Called every gyro loop iteration. Computes P, I, D terms and applies filtering, feedforward, and limits."
+    }
+  },
+  "mixTable": {
+    "type": "function",
+    "file": "src/main/flight/mixer.c",
+    "line": 156,
+    "signature": "void mixTable(timeUs_t currentTimeUs)",
+    "doc_comment": {
+      "brief": "Calculate motor outputs from PID results",
+      "description": "Transforms PID axis outputs into individual motor commands using the configured mixer geometry."
+    }
+  },
+  "pidProfile_t": {
+    "type": "struct",
+    "file": "src/main/flight/pid.h",
+    "line": 45,
+    "fields": ["pid_gains", "dterm_lpf1_type", "dterm_lpf1_hz", "..."],
+    "doc_comment": {
+      "brief": "PID controller configuration profile"
+    }
+  }
+}
+```
+
+### Output Example: call-graph.json
+
+```json
+{
+  "pidController": [
+    "applyItermRelax",
+    "applyDtermFiltering",
+    "applyAntiGravity",
+    "constrainf",
+    "pidApplyFeedforward"
+  ],
+  "taskMainPidLoop": [
+    "pidController",
+    "mixTable",
+    "writeMotors",
+    "updateArmingStatus"
+  ]
+}
+```
+
+### Update Cost
+
+When code changes:
+```bash
+# Re-run structural analysis (~5 seconds for entire Betaflight codebase)
+python structural_analyzer.py /path/to/betaflight
+
+# Compare with previous structure
+diff structural/symbols.json.old structural/symbols.json
+
+# Only LLM cost: if a subsystem was significantly restructured,
+# regenerate that subsystem doc (~$0.15)
+```
+
+---
+
+## LLM-Generated Content Specification
+
+### architecture.md Template
+
+```markdown
+# Betaflight Architecture Overview
+
+## System Purpose
+[2-3 sentences: what Betaflight is and does]
+
+## Core Execution Model
+[Describe the scheduler, task priorities, timing]
+
+## Major Subsystems
+[List each subsystem with 1-sentence description, link to subsystem doc]
+
+## Data Flow
+[How sensor data flows through to motor output]
+
+## Key Files
+[Top 10 most important files with one-line descriptions]
+
+## Build System
+[How to build, key make targets, supported platforms]
+```
+
+**Generation prompt**:
+```
+Read the following source files and generate an architecture overview
+following this template. Focus on accuracy over completeness.
+Include file:line references for key claims.
+
+Files to read:
+- src/main/fc/init.c (initialization)
+- src/main/scheduler/scheduler.c (task system)
+- src/main/fc/core.c (main loop)
+- src/main/flight/pid.c (first 100 lines for structure)
+- Makefile (build system)
+```
+
+### subsystem/*.md Template
+
+```markdown
+# [Subsystem Name]
+
+## Purpose
+[What this subsystem does, why it exists]
+
+## Key Files
+| File | Purpose | Key Functions |
+|------|---------|---------------|
+| ... | ... | ... |
+
+## Architecture
+[How components within this subsystem interact]
+
+## Configuration
+[Key settings that affect this subsystem, where they're defined]
+
+## Entry Points
+[Main functions that external code calls into this subsystem]
+
+## Dependencies
+[What this subsystem requires from other subsystems]
+```
+
+### deep-dives/*.md - Only When Truly Needed
+
+Criteria for a deep-dive document:
+1. **Algorithmic complexity**: Non-obvious math or logic
+2. **High query frequency**: Users often ask about this
+3. **Source code is insufficient**: Reading the code doesn't explain the "why"
+
+Examples that warrant deep-dives:
+- PID controller (tuning theory, not just code)
+- Gyro filtering (why cascaded filters? what are the tradeoffs?)
+- Motor mixing (geometry math)
+
+Examples that do NOT warrant deep-dives:
+- UART driver (just read the code)
+- LED strip control (straightforward)
+- Most configuration handling (self-explanatory)
+
+---
+
+## Query Topics Index
+
+### topics.json Structure
+
+```json
+{
+  "topics": {
+    "pid": {
+      "description": "PID controller, tuning, gains",
+      "primary_files": ["flight/pid.c", "flight/pid.h"],
+      "related_files": ["flight/mixer.c", "fc/core.c"],
+      "subsystem": "flight-control",
+      "deep_dive": "pid-controller.md",
+      "keywords": ["pid", "p-term", "i-term", "d-term", "tuning", "gains", "kp", "ki", "kd"]
+    },
+    "failsafe": {
+      "description": "Safety system when signal lost",
+      "primary_files": ["flight/failsafe.c", "flight/failsafe.h"],
+      "related_files": ["fc/core.c", "fc/rc.c", "rx/rx.c"],
+      "subsystem": "safety",
+      "keywords": ["failsafe", "rxloss", "signal loss", "landing", "drop"]
+    },
+    "dshot": {
+      "description": "Digital motor protocol",
+      "primary_files": ["drivers/dshot.c", "drivers/dshot_command.c"],
+      "related_files": ["flight/mixer.c", "io/motors.c"],
+      "subsystem": "motor-output",
+      "keywords": ["dshot", "dshot150", "dshot300", "dshot600", "bidirectional", "rpm"]
+    }
+  }
+}
+```
+
+### How Topics Index is Used
+
+```python
+def find_relevant_context(query: str, topics: dict, symbols: dict) -> Context:
+    """Determine what to load for a given query."""
+
+    # 1. Match query against topic keywords
+    matched_topics = []
+    query_lower = query.lower()
+    for topic_name, topic_data in topics["topics"].items():
+        score = sum(1 for kw in topic_data["keywords"] if kw in query_lower)
+        if score > 0:
+            matched_topics.append((topic_name, topic_data, score))
+
+    matched_topics.sort(key=lambda x: x[2], reverse=True)
+
+    # 2. Collect files to load
+    files_to_load = []
+    deep_dives = []
+    subsystem_docs = []
+
+    for topic_name, topic_data, score in matched_topics[:2]:  # Top 2 topics
+        files_to_load.extend(topic_data["primary_files"])
+        files_to_load.extend(topic_data["related_files"][:2])  # Limit related
+
+        if topic_data.get("deep_dive"):
+            deep_dives.append(topic_data["deep_dive"])
+
+        subsystem_docs.append(topic_data["subsystem"])
+
+    # 3. Symbol-based expansion
+    # Search symbols.json for query terms
+    for symbol_name, symbol_data in symbols.items():
+        if any(term in symbol_name.lower() for term in query_lower.split()):
+            files_to_load.append(symbol_data["file"])
+
+    # 4. Deduplicate and limit
+    files_to_load = list(dict.fromkeys(files_to_load))[:6]  # Max 6 files
+
+    return Context(
+        source_files=files_to_load,
+        deep_dives=deep_dives[:1],           # Max 1 deep-dive
+        subsystem_docs=subsystem_docs[:2],   # Max 2 subsystem docs
+    )
+```
+
+---
+
+## Implementation Phases
+
+### Phase 1: Structural Foundation (Day 1)
+
+**Goal**: Working static analysis pipeline with comment extraction
+
+**Tasks**:
+1. Set up tree-sitter-c parser
+2. Write structural analyzer script (including comment extraction)
+3. Generate symbols.json, call-graph.json, doc-comments.json, inline-comments.json
+4. Create .betaflight-docs/ directory structure
+5. Extract TODO/FIXME markers
+
+**Output**:
+```
+.betaflight-docs/
+├── structural/
+│   ├── symbols.json           (~15K symbols with doc_comment fields)
+│   ├── call-graph.json        (~5K edges)
+│   └── includes.json
+├── extracted/
+│   ├── doc-comments.json      (Doxygen comments linked to symbols)
+│   ├── inline-comments.json   (Significant inline comments by file:line)
+│   └── todo-fixme.json        (All TODO/FIXME/HACK markers)
+└── metadata.json
+```
+
+**Cost**: $0 (no LLM usage)
+
+### Phase 1.5: External Knowledge Gathering (Day 1-2)
+
+**Goal**: Index all existing human-written documentation
+
+**Tasks**:
+1. Parse README.md files into searchable sections
+2. Extract CLI help text (commands and settings descriptions)
+3. Build wiki topic index (scrape page titles and URLs)
+4. Optionally cache key wiki pages as markdown
+5. Extract git history for significant commits per file
+
+**Output**:
+```
+.betaflight-docs/
+├── extracted/
+│   ├── readme-sections.json   (Parsed README content)
+│   ├── cli-help.json          (CLI command/setting descriptions)
+│   └── config-descriptions.json (Parameter help from source)
+├── external/
+│   ├── wiki-index.json        (Topic → URL mappings)
+│   └── wiki-cache/            (Optional cached pages)
+└── git-context/
+    ├── recent-changes.json    (Last 100 commits with metadata)
+    └── file-history.json      (Per-file change history)
+```
+
+**Cost**: $0 (scraping/parsing, no LLM usage)
+
+### Phase 2: Core Understanding (Day 2-3)
+
+**Goal**: Minimal LLM-generated context
+
+**Tasks**:
+1. Generate architecture.md from key files
+2. Generate 10-15 subsystem docs
+3. Create topics.json mapping
+
+**Output**:
+```
+.betaflight-docs/
+└── understanding/
+    ├── architecture.md
+    ├── subsystems/
+    │   ├── flight-control.md
+    │   ├── sensor-fusion.md
+    │   └── ... (13 more)
+    └── query-patterns/
+        └── topics.json
+```
+
+**Cost**: ~$2-3 (500K-750K tokens)
+
+### Phase 3: Deep Dives (Day 4-5)
+
+**Goal**: Detailed algorithm explanations
+
+**Tasks**:
+1. Identify 5-10 genuinely complex algorithms
+2. Generate deep-dive documents
+3. Link from subsystem docs
+
+**Output**:
+```
+.betaflight-docs/
+└── understanding/
+    └── deep-dives/
+        ├── pid-controller.md
+        ├── gyro-filtering.md
+        └── ... (3-8 more)
+```
+
+**Cost**: ~$1-2 (300K-500K tokens)
+
+### Phase 4: Query Interface (Day 6-7)
+
+**Goal**: Working Claude skill
+
+**Tasks**:
+1. Implement context selection algorithm
+2. Build skill that loads structure + source
+3. Test with sample queries
+4. Iterate on context quality
+
+**Deliverable**: Functional skill for Betaflight questions
+
+### Phase 5: Maintenance Automation (Week 2)
+
+**Goal**: Keep docs synchronized
+
+**Tasks**:
+1. Script to detect structural changes
+2. Heuristics for "significant" changes requiring doc updates
+3. CI integration (optional)
+
+---
+
+## Cost Comparison
+
+### Original Proposal
+
+| Phase | Tokens | Cost |
+|-------|--------|------|
+| Architecture | 50K | $0.15 |
+| Subsystems | 225K | $0.68 |
+| Core files (250) | 3.0M | $9.00 |
+| Functions (600) | 3.6M | $10.80 |
+| Dependencies | 1.6M | $4.80 |
+| Drivers (200) | 1.0M | $3.00 |
+| **Total** | **9.5M** | **$28.43** |
+
+### This Counter-Proposal
+
+| Phase | Tokens | Cost |
+|-------|--------|------|
+| Structural analysis | 0 | $0.00 |
+| Architecture | 50K | $0.15 |
+| Subsystems (15) | 225K | $0.68 |
+| Deep-dives (10) | 200K | $0.60 |
+| Topics index | 100K | $0.30 |
+| **Total** | **575K** | **$1.73** |
+
+**Savings: 94%** ($1.73 vs $28.43)
+
+### Per-Query Cost Comparison
+
+Original (load summaries):
+- Load 3 file summaries: ~6K tokens
+- Generate answer: ~2K tokens
+- Total: ~8K tokens, ~$0.024/query
+
+Counter-proposal (load source):
+- Load subsystem doc: ~2K tokens
+- Load source sections: ~4K tokens (cached after first query: ~400 tokens)
+- Generate answer: ~2K tokens
+- First query: ~8K tokens, ~$0.024
+- Repeat queries same files: ~4.4K tokens, ~$0.013
+
+**With prompt caching, source-based queries become cheaper than summary-based queries.**
+
+---
+
+## Handling Edge Cases
+
+### "I Don't Know" Scenarios
+
+When structural index doesn't have clear matches:
+
+```python
+def handle_uncertain_query(query: str) -> Response:
+    matches = find_relevant_context(query, topics, symbols)
+
+    if matches.confidence < 0.3:
+        # Low confidence - offer to search
+        return Response(
+            answer="I'm not certain which part of the codebase handles this. "
+                   "Would you like me to search for specific terms?",
+            offer_search=True,
+            suggested_terms=extract_searchable_terms(query)
+        )
+
+    # Proceed with best-effort context
+    return synthesize_answer(query, matches)
+```
+
+### Queries About Non-Existent Features
+
+```
+User: "How does Betaflight handle terrain following?"
+
+Response: "I searched the codebase structure and don't see terrain
+following functionality. Betaflight is primarily designed for manual/acro
+flying and stabilization. You might be thinking of:
+- GPS rescue (returns craft when signal lost)
+- Altitude hold (maintains altitude, not ground clearance)
+
+Would you like information about either of these?"
+```
+
+### Version Mismatches
+
+```python
+def check_version_alignment(query_context: Context) -> Warning | None:
+    user_version = detect_user_betaflight_version()  # From git
+    docs_version = metadata["understanding_version"]
+
+    if user_version != docs_version:
+        changed_files = git_diff_files(docs_version, user_version)
+        relevant_changed = set(changed_files) & set(query_context.source_files)
+
+        if relevant_changed:
+            return Warning(
+                f"Your code ({user_version}) differs from docs ({docs_version}). "
+                f"Files that may have changed: {relevant_changed}. "
+                "I'll read current source to ensure accuracy."
+            )
+
+    return None
+```
+
+---
+
+## Why This Approach is More Robust
+
+### 1. Ground Truth Answers
+
+Every answer is synthesized from actual source code, not a summary that might:
+- Be outdated
+- Miss details
+- Contain hallucinations
+- Over-generalize
+
+### 2. Graceful Degradation
+
+If structural index is incomplete:
+- Still have grep/search fallback
+- Can read any file directly
+- No "documentation gap" failures
+
+### 3. Minimal Maintenance
+
+| Change Type | Original Approach | This Approach |
+|-------------|-------------------|---------------|
+| Typo fix | Regenerate file summary | Nothing (structural unchanged) |
+| New function | Generate function doc | Re-run parser (5 sec) |
+| Refactor file | Regenerate file + dependents | Re-run parser |
+| New algorithm | Generate multiple docs | Maybe add deep-dive |
+| Bug fix | Potentially stale summaries | Nothing (read current source) |
+
+### 4. Lower Risk
+
+- No 847-task queue to manage
+- No complex patch system
+- No cache invalidation logic
+- Simpler = fewer bugs
+
+---
+
+## Limitations and Tradeoffs
+
+### What This Approach Does Worse
+
+1. **First query is slower**: No pre-cached summaries means first query on a topic reads more source
+2. **Less polished prose**: Answers synthesized on-the-fly may be less refined than carefully edited summaries
+3. **Requires good structural analysis**: If tree-sitter parsing fails on edge cases, index is incomplete
+
+### Mitigations
+
+1. **Prompt caching**: Second+ queries on same files are fast
+2. **Subsystem docs provide polish**: High-level understanding is pre-written
+3. **Graceful fallback**: Can always grep if structural index misses something
+
+### When Original Approach Might Be Better
+
+- If you want documentation as a standalone artifact (e.g., publish to website)
+- If query volume is extremely high (amortize generation cost)
+- If you distrust LLM synthesis and want human-reviewed summaries
+
+---
+
+## Conclusion
+
+The original proposal optimizes for pre-generation: "document everything, query the docs."
+
+This counter-proposal optimizes for **knowledge aggregation**: "index structure, extract existing documentation, read source on demand."
+
+### The Three-Layer Knowledge Hierarchy
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│ Layer 3: LLM-Generated Understanding (expensive, minimal)       │
+│   - Architecture overview                                        │
+│   - Subsystem docs                                               │
+│   - Deep-dives for complex algorithms                           │
+│   Only generate where Layers 1-2 are insufficient               │
+└─────────────────────────────────────────────────────────────────┘
+                              ▲
+                              │
+┌─────────────────────────────────────────────────────────────────┐
+│ Layer 2: Extracted Human Knowledge (free, authoritative)        │
+│   - Doc comments (@brief, @param from source)                   │
+│   - Inline comments (developer intent)                          │
+│   - README sections, CLI help, wiki pages                       │
+│   - Commit messages (change context)                            │
+│   Already written by developers—just index it                   │
+└─────────────────────────────────────────────────────────────────┘
+                              ▲
+                              │
+┌─────────────────────────────────────────────────────────────────┐
+│ Layer 1: Structural Analysis (free, complete)                   │
+│   - Symbols, call graphs, type definitions                      │
+│   - Parsed via tree-sitter, deterministic                       │
+│   Foundation for all queries                                    │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+### Key Insights
+
+1. **Developers have already written documentation**—in comments, commit messages, and READMEs. The system should be a *knowledge aggregator*, not a knowledge generator.
+
+2. **Source code + existing comments > LLM-generated summaries**. Summaries are lossy and get stale. Source with context is authoritative.
+
+3. **Structure is the foundation**. With good structural indexes, you can find relevant code instantly. The LLM's job is synthesis, not search.
+
+4. **Prompt caching changes the economics**. Reading the same source files repeatedly is cheap. Pre-generating summaries to avoid re-reading is premature optimization.
+
+**Recommended path forward**:
+1. Build structural analyzer with comment extraction (Phase 1) - zero LLM cost
+2. Index all existing documentation (Phase 1.5) - zero LLM cost
+3. Test query quality with extracted knowledge + source reading
+4. Add LLM-generated understanding only where existing docs are insufficient
+5. Iterate based on actual query patterns
+
+---
+
+## Files to Create
+
+After this document is reviewed:
+
+### Phase 1: Structural Analysis
+1. `tools/structural_analyzer.py` - Tree-sitter parser with comment extraction
+2. `.betaflight-docs/structural/symbols.json` - Symbol index
+3. `.betaflight-docs/structural/call-graph.json` - Call relationships
+4. `.betaflight-docs/extracted/doc-comments.json` - Doxygen comments
+5. `.betaflight-docs/extracted/inline-comments.json` - Significant inline comments
+6. `.betaflight-docs/extracted/todo-fixme.json` - TODO/FIXME markers
+
+### Phase 1.5: Knowledge Extraction
+7. `tools/readme_parser.py` - Parse README files into sections
+8. `tools/cli_help_extractor.py` - Extract CLI command help
+9. `tools/wiki_indexer.py` - Build wiki topic index
+10. `tools/git_context.py` - Extract commit history
+11. `.betaflight-docs/extracted/readme-sections.json`
+12. `.betaflight-docs/extracted/cli-help.json`
+13. `.betaflight-docs/external/wiki-index.json`
+14. `.betaflight-docs/git-context/recent-changes.json`
+
+### Phase 2-3: LLM-Generated Understanding
+15. `.betaflight-docs/understanding/architecture.md` - System overview
+16. `.betaflight-docs/understanding/subsystems/*.md` - Subsystem docs (10-15)
+17. `.betaflight-docs/understanding/deep-dives/*.md` - Algorithm explanations (5-10)
+
+### Phase 4: Query Interface
+18. `tools/query_context.py` - Context assembly logic
+19. Skill implementation for querying (uses all of the above)
+
+---
+
+**End of Counter-Proposal**
+
+*This document presents an alternative approach emphasizing structural analysis over pre-generated summaries. The approaches can be hybridized if needed—the key insight is that structural indexing should be the foundation regardless of how much prose documentation is generated.*
